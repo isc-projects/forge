@@ -170,3 +170,75 @@ def test_v4_allocators_sflq_randomness(backend, scope, servers):
         )
 
     srv_msg.check_leases(leases_subnet1, backend=backend)
+
+
+@pytest.mark.v4
+@pytest.mark.allocators
+@pytest.mark.parametrize("backend", ["postgresql", "mysql"])
+@pytest.mark.parametrize("servers", ["single", "dual"])
+def test_v4_allocator_exhausted_pool(backend, servers):
+    """This test will check if kea will not assign address from exhausted pool.
+    :param backend: database backend to use
+    :type backend: str
+    :param servers: number of kea servers to run tests on
+    :type servers: str
+    """
+    misc.test_setup()
+    srv_control.config_srv_subnet('192.167.0.0/16', '192.167.0.1-192.167.0.4', allocator="shared-flq")
+    srv_control.new_pool('192.167.0.6-192.167.0.8', 0)
+    srv_control.new_pool('192.167.0.10-192.167.0.14', 0)
+
+    srv_control.define_lease_db_backend(backend)
+    if servers == "dual":
+        configure_listening_addresses_on_the_database_server(
+            backend, host=world.f_cfg.mgmt_address
+        )
+    srv_control.add_hooks('libdhcp_lease_cmds.so')
+    srv_control.add_unix_socket()
+    srv_control.build_and_send_config_files()
+    srv_control.start_srv('DHCP', 'started')
+
+    # SERVER 2
+    if servers == "dual":
+        misc.test_setup()
+        srv_control.clear_some_data("all", dest=world.f_cfg.mgmt_address_2)
+        srv_control.config_srv_subnet('192.167.0.0/16', '192.167.0.1-192.167.0.4', allocator="shared-flq")
+        srv_control.new_pool('192.167.0.6-192.167.0.8', 0)
+        srv_control.new_pool('192.167.0.10-192.167.0.14', 0)
+
+        srv_control.define_lease_db_backend(backend, db_host=world.f_cfg.mgmt_address)
+        world.dhcp_cfg["interfaces-config"]["interfaces"] = []
+        srv_control.add_hooks('libdhcp_lease_cmds.so')
+        srv_control.add_unix_socket()
+        srv_control.build_and_send_config_files(dest=world.f_cfg.mgmt_address_2)
+        srv_control.start_srv("DHCP", "started", dest=world.f_cfg.mgmt_address_2)
+
+    leases_subnet1 = []
+    for i in range(10, 22):
+        leases_subnet1.append(
+            _get_sflq_lease_4(f"22:00:00:00:00:{i}", "192.167.0.1", leases_subnet1, netmask=24)
+        )
+
+    srv_msg.check_leases(leases_subnet1, backend=backend)
+
+    # Verify that server has no free addresses and is not responding to DISCOVER.
+    misc.test_procedure()
+    srv_msg.client_sets_value('Client', 'chaddr', '20:20:20:20:20:22')
+    srv_msg.client_send_msg('DISCOVER')
+
+    misc.pass_criteria()
+    srv_msg.send_wait_for_message('MUST', None, expect_response=False)
+
+    # Delete leases from the server and server is responding.
+    for lease in leases_subnet1:
+        cmd = {"command": "lease4-del",
+               "arguments": {"ip-address": lease["address"]}}
+        srv_msg.send_ctrl_cmd_via_socket(cmd)
+
+    misc.test_procedure()
+    srv_msg.client_sets_value('Client', 'chaddr', '20:20:20:20:20:22')
+    srv_msg.client_send_msg('DISCOVER')
+
+    misc.pass_criteria()
+    srv_msg.send_wait_for_message('MUST', "OFFER")
+    srv_msg.response_check_include_option(1)
