@@ -167,7 +167,7 @@ update_node() {
         incus exec kea-"$1" -- curl -s -L "https://gitlab.isc.org/isc-projects/kea/-/raw/$hammerBranch/hammer.py" -o /tmp/hammer.py
         log "Running hammer, output in /tmp/kea-$1-hammer.log"
         # This is a neat trick, commands executed by hammer are still printed to stdout
-        incus exec kea-"$1" -- python3 /tmp/hammer.py prepare-system -w mysql pgsql forge shell gssapi netconf > /tmp/kea-"$1"-hammer.log
+        incus exec kea-"$1" -- python3 /tmp/hammer.py prepare-system -w forge gssapi mysql netconf pgsql sanitizers > /tmp/kea-"$1"-hammer.log
     fi
 }
 
