@@ -42,7 +42,8 @@ def _restart_all_databases(backend):
 
 
 def _get_sflq_lease_4(
-    mac: str, giaddr: str, all_leases: list = None, netmask: int = 16
+    mac: str, giaddr: str, all_leases: list = None, netmask: int = 16,
+    server: str = "$(SRV4_ADDR)",
 ):
     """Get v4 lease from kea. Check if address is correct by checking previously assigned address.
     :param mac: mac address of a client
@@ -53,13 +54,15 @@ def _get_sflq_lease_4(
     :type all_leases:
     :param netmask: subnet netmask
     :type netmask:
+    :param server: unicast address of the Kea server that should answer
+    :type server: str
     :return: dictionary with single lease
     :rtype: dict
     """
     misc.test_procedure()
     srv_msg.network_variable("source_port", 67)
     srv_msg.network_variable("source_address", "$(GIADDR4)")
-    srv_msg.network_variable("destination_address", "$(SRV4_ADDR)")
+    srv_msg.network_variable("destination_address", server)
     srv_msg.client_sets_value("Client", "giaddr", giaddr)
     srv_msg.client_sets_value("Client", "chaddr", mac)  # '00:00:00:00:00:22'
     srv_msg.client_sets_value("Client", "hops", 1)
@@ -68,8 +71,15 @@ def _get_sflq_lease_4(
     misc.pass_criteria()
     msg = srv_msg.send_wait_for_message("MUST", "OFFER")[0]
     srv_msg.response_check_include_option(1)
+    srv_msg.response_check_include_option(54)
+    srv_msg.response_check_option_content(54, "value", server)
 
     misc.test_procedure()
+    # Keep the REQUEST on the same server. The Ethernet destination is broadcast,
+    # so a broadcast IP would be answered by every server sharing the subnet.
+    srv_msg.network_variable("source_port", 67)
+    srv_msg.network_variable("source_address", "$(GIADDR4)")
+    srv_msg.network_variable("destination_address", server)
     srv_msg.client_sets_value("Client", "giaddr", giaddr)
     srv_msg.client_sets_value("Client", "hops", 1)
     srv_msg.client_sets_value("Client", "chaddr", mac)
@@ -99,6 +109,47 @@ def _get_sflq_lease_4(
     return lease
 
 
+def _expect_no_sflq_offer(mac: str, giaddr: str, server: str = "$(SRV4_ADDR)"):
+    """Send a relayed DISCOVER to one server and expect no offer.
+
+    :param mac: mac address of a client
+    :type mac: str
+    :param giaddr: relay address selecting the subnet
+    :type giaddr: str
+    :param server: unicast address of the Kea server
+    :type server: str
+    """
+    misc.test_procedure()
+    srv_msg.network_variable("source_port", 67)
+    srv_msg.network_variable("source_address", "$(GIADDR4)")
+    srv_msg.network_variable("destination_address", server)
+    srv_msg.client_sets_value("Client", "giaddr", giaddr)
+    srv_msg.client_sets_value("Client", "chaddr", mac)
+    srv_msg.client_sets_value("Client", "hops", 1)
+    srv_msg.client_send_msg("DISCOVER")
+
+    misc.pass_criteria()
+    srv_msg.send_wait_for_message("MUST", None, expect_response=False)
+
+
+def _sflq_free_lease_count(dest: str = world.f_cfg.mgmt_address) -> int:
+    """Return free-leases reported for the single v4 SFLQ pool.
+
+    :param dest: management address of the Kea server to query
+    :type dest: str
+    :return: number of addresses still in the shared free-lease table
+    :rtype: int
+    """
+    response = srv_msg.send_ctrl_cmd_via_socket(
+        {"command": "sflq-pool4-get-all"}, destination_address=dest
+    )
+    if isinstance(response, list):
+        response = response[0]
+    pools = response["arguments"]["pools"]
+    assert len(pools) == 1, f"Expected one SFLQ pool, got {pools}"
+    return pools[0]["free-leases"]
+
+
 @pytest.mark.usefixtures('_restart_all_databases')
 @pytest.mark.v4
 @pytest.mark.ha  # Piggybacking on HA test so we do not have to run separate job for only one test using dual_server.
@@ -125,7 +176,7 @@ def test_v4_allocators_sflq_randomness(backend, scope, servers):
         for j in range(1, 250):
             srv_control.new_pool(f"192.{i}.{j}.0/32", 0)
 
-    if scope == "shared_networks":
+    if scope == "shared-networks":
         srv_control.shared_subnet("192.0.0.0/8", 0)
         srv_control.set_conf_parameter_shared_subnet("name", '"name-abc"', 0)
         srv_control.set_conf_parameter_shared_subnet(
@@ -149,7 +200,7 @@ def test_v4_allocators_sflq_randomness(backend, scope, servers):
             for j in range(1, 250):
                 srv_control.new_pool(f"192.{i}.{j}.0/32", 0)
 
-        if scope == "shared_networks":
+        if scope == "shared-networks":
             srv_control.shared_subnet("192.0.0.0/8", 0)
             srv_control.set_conf_parameter_shared_subnet("name", '"name-abc"', 0)
 
@@ -242,3 +293,93 @@ def test_v4_allocator_exhausted_pool(backend, servers):
     misc.pass_criteria()
     srv_msg.send_wait_for_message('MUST', "OFFER")
     srv_msg.response_check_include_option(1)
+
+
+@pytest.mark.usefixtures("_restart_all_databases")
+@pytest.mark.v4
+@pytest.mark.ha  # Piggybacking on HA test so we do not have to run separate job for only one test using dual_server.
+@pytest.mark.dual_server
+@pytest.mark.allocators
+@pytest.mark.parametrize("backend", ["postgresql", "mysql"])
+def test_v4_allocator_shared_between_servers(backend):
+    """Two servers must allocate from one shared free-lease queue.
+
+    Clients are relayed to server 1 and server 2 in turn. The four addresses
+    in the pool are each handed out once. With the pool empty, neither server
+    offers an address. Deleting a lease through server 1 returns that address
+    to the queue, and server 2 is the server that gives it out again.
+
+    :param backend: database backend
+    :type backend: str
+    """
+
+    misc.test_setup()
+    srv_control.config_srv_subnet(
+        "192.167.0.0/16", "192.167.0.10-192.167.0.13", allocator="shared-flq"
+    )
+    srv_control.add_hooks('libdhcp_lease_cmds.so')
+    srv_control.add_unix_socket()
+    srv_control.define_lease_db_backend(backend)
+
+    configure_listening_addresses_on_the_database_server(
+        backend, host=world.f_cfg.mgmt_address
+    )
+    srv_control.build_and_send_config_files()
+    srv_control.start_srv("DHCP", "started")
+
+    # SERVER 2
+    misc.test_setup()
+    srv_control.clear_some_data("all", dest=world.f_cfg.mgmt_address_2)
+    srv_control.config_srv_subnet(
+        "192.167.0.0/16", "192.167.0.10-192.167.0.13", allocator="shared-flq"
+    )
+    srv_control.add_hooks('libdhcp_lease_cmds.so')
+    srv_control.add_unix_socket()
+    srv_control.define_lease_db_backend(backend, db_host=world.f_cfg.mgmt_address)
+    srv_control.build_and_send_config_files(dest=world.f_cfg.mgmt_address_2)
+    srv_control.start_srv("DHCP", "started", dest=world.f_cfg.mgmt_address_2)
+
+    # The second server must not create a second copy of the pool.
+    assert _sflq_free_lease_count() == 4
+    assert _sflq_free_lease_count(world.f_cfg.mgmt_address_2) == 4
+
+    servers = ["$(SRV4_ADDR)", world.f_cfg.srv4_addr_2]
+    leases = []
+    for i, server in enumerate(servers * 2):
+        leases.append(
+            _get_sflq_lease_4(
+                f"22:00:00:00:00:{10 + i:02x}", "192.167.0.1", leases, server=server
+            )
+        )
+
+    addresses = [lease["address"] for lease in leases]
+    pool = {str(ipaddress.IPv4Address("192.167.0.10") + offset) for offset in range(4)}
+    assert set(addresses) == pool, (
+        f"Shared queue handed out {addresses}, expected each address of {sorted(pool)} once"
+    )
+    srv_msg.check_leases(leases, backend=backend)
+    assert _sflq_free_lease_count() == 0
+    assert _sflq_free_lease_count(world.f_cfg.mgmt_address_2) == 0
+
+    _expect_no_sflq_offer("22:00:00:00:00:20", "192.167.0.1", "$(SRV4_ADDR)")
+    _expect_no_sflq_offer("22:00:00:00:00:21", "192.167.0.1", world.f_cfg.srv4_addr_2)
+
+    # Return one address through server 1. Server 2 must be able to lease it.
+    released = leases[0]["address"]
+    srv_msg.send_ctrl_cmd_via_socket(
+        {"command": "lease4-del", "arguments": {"ip-address": released}}
+    )
+    assert _sflq_free_lease_count() == 1
+    assert _sflq_free_lease_count(world.f_cfg.mgmt_address_2) == 1
+
+    reused = _get_sflq_lease_4(
+        "22:00:00:00:00:22", "192.167.0.1", [], server=world.f_cfg.srv4_addr_2
+    )
+    assert reused["address"] == released, (
+        f"Server 2 offered {reused['address']} after server 1 deleted {released}"
+    )
+    assert _sflq_free_lease_count() == 0
+    assert _sflq_free_lease_count(world.f_cfg.mgmt_address_2) == 0
+
+    srv_msg.check_leases(leases[0], backend=backend, should_succeed=False)
+    srv_msg.check_leases(leases[1:] + [reused], backend=backend)
