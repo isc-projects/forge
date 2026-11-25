@@ -1065,7 +1065,7 @@ def send_ctrl_cmd_via_http(command, address, port, exp_result=0, exp_failed=Fals
         d_headers.update({'Authorization': f'Basic {b64encode(user_passwd.encode("utf-8")).decode("ascii")}'})
     elif auth is not None and auth != "missing":
         print(f"Adding authorization: {auth}")
-        print("")
+        print()
         d_headers.update({'Authorization': f'Basic {b64encode(auth.encode("utf-8")).decode("ascii")}'})
 
     address = address if '.' in address else f'[{address}]'
@@ -1081,7 +1081,7 @@ def send_ctrl_cmd_via_http(command, address, port, exp_result=0, exp_failed=Fals
 
     exception = None
     try:
-        response = requests.post(addr, headers=d_headers, data=command, verify=verify, cert=cert, timeout=300)
+        response = requests.post(addr, headers=d_headers, data=command, verify=verify, cert=cert, timeout=600)
     except requests.exceptions.ConnectionError as e:
         # this is weird, if post fail it should have 400 or 500 but it's not created instead
         response = None
