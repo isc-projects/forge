@@ -75,7 +75,7 @@ def _get_sflq_lease_4(
     srv_msg.response_check_option_content(54, "value", server)
 
     misc.test_procedure()
-    # Keep the REQUEST on the same server. The Ethernet destination is broadcast,
+    # Keep the REQUEST on the same server. The Ethernet destination is broadcast by default,
     # so a broadcast IP would be answered by every server sharing the subnet.
     srv_msg.network_variable("source_port", 67)
     srv_msg.network_variable("source_address", "$(GIADDR4)")
