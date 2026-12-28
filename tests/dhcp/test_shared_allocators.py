@@ -223,7 +223,10 @@ def test_v4_allocators_sflq_randomness(backend, scope, servers):
     srv_msg.check_leases(leases_subnet1, backend=backend)
 
 
+@pytest.mark.usefixtures("_restart_all_databases")
 @pytest.mark.v4
+@pytest.mark.ha  # Piggybacking on HA test so we do not have to run separate job for only one test using dual_server.
+@pytest.mark.dual_server
 @pytest.mark.allocators
 @pytest.mark.parametrize("backend", ["postgresql", "mysql"])
 @pytest.mark.parametrize("servers", ["single", "dual"])
